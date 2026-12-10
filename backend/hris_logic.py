@@ -150,6 +150,76 @@ def is_valid_tan(tan: str) -> bool:
     return bool(re.match(r"^[A-Z]{4}[0-9]{5}[A-Z]{1}$", (tan or "").strip().upper()))
 
 
+def is_valid_us_ein(ein: str) -> bool:
+    cleaned = (ein or "").strip()
+    return bool(re.match(r"^\d{2}-?\d{7}$", cleaned))
+
+
+def is_valid_us_routing_number(routing: str) -> bool:
+    cleaned = (routing or "").strip()
+    return bool(re.match(r"^\d{9}$", cleaned))
+
+
+def is_valid_us_ssn_or_itin(tax_id: str) -> bool:
+    cleaned = (tax_id or "").strip()
+    return bool(re.match(r"^\d{3}-?\d{2}-?\d{4}$", cleaned) or is_valid_us_ein(cleaned))
+
+
+def is_valid_bank_routing_for_profile(code: str, country_profile: str = "IN") -> bool:
+    profile = (country_profile or "IN").upper()
+    cleaned = (code or "").strip().upper()
+    if profile == "IN":
+        return is_valid_ifsc_code(cleaned)
+    if profile == "US":
+        return is_valid_us_routing_number(cleaned)
+    return bool(
+        is_valid_ifsc_code(cleaned)
+        or is_valid_us_routing_number(cleaned)
+        or re.match(r"^[A-Z0-9\-]{6,20}$", cleaned)
+    )
+
+
+def is_valid_tax_id_for_profile(tax_id: str, country_profile: str = "IN") -> bool:
+    profile = (country_profile or "IN").upper()
+    cleaned = (tax_id or "").strip().upper()
+    if not cleaned:
+        return True
+    if profile == "IN":
+        return is_valid_pan_number(cleaned)
+    if profile == "US":
+        return is_valid_us_ssn_or_itin(cleaned)
+    return bool(
+        is_valid_pan_number(cleaned)
+        or is_valid_us_ssn_or_itin(cleaned)
+        or re.match(r"^[A-Z0-9\-]{5,20}$", cleaned)
+    )
+
+
+def is_valid_company_reg_ids_for_profile(
+    primary_tax_id: str, secondary_tax_id: str, country_profile: str = "IN"
+) -> tuple[bool, str | None]:
+    profile = (country_profile or "IN").upper()
+    p = (primary_tax_id or "").strip().upper()
+    s = (secondary_tax_id or "").strip().upper()
+    if profile == "IN":
+        if not is_valid_gstin(p):
+            return False, "GSTIN must be a valid 15-character Indian GSTIN (e.g., 29AABCK4821F1Z5)"
+        if not is_valid_tan(s):
+            return False, "TAN must be a valid 10-character Indian TAN (e.g., BLRK14829D)"
+        return True, None
+    if profile == "US":
+        if not is_valid_us_ein(p):
+            return False, "Federal EIN must be a valid 9-digit US EIN (e.g., 12-3456789)"
+        if s and not re.match(r"^[A-Z0-9\-]{3,24}$", s):
+            return False, "State Tax ID must be 3 to 24 alphanumeric characters"
+        return True, None
+    if not re.match(r"^[A-Z0-9\-]{4,24}$", p):
+        return False, "Primary Tax Registration ID must be 4 to 24 alphanumeric characters"
+    if s and not re.match(r"^[A-Z0-9\-]{3,24}$", s):
+        return False, "Secondary Tax ID must be 3 to 24 alphanumeric characters"
+    return True, None
+
+
 def compute_default_hra(basic_salary: float) -> float:
     return float(round(max(0.0, basic_salary) * 0.4))
 
@@ -203,6 +273,32 @@ def decrypt_sensitive_field(payload: str) -> str:
         return pt.decode("utf-8")
     except Exception:
         return ""
+
+
+BINARY_ENVELOPE_MAGIC = b"KSTENC1\x00"
+
+
+def encrypt_binary_blob(data: bytes) -> bytes:
+    """Encrypts raw file bytes with AES-256-GCM using a self-identifying envelope."""
+    key = _resolve_encryption_key()
+    iv = secrets.token_bytes(12)
+    ct_and_tag = AESGCM(key).encrypt(iv, data, None)
+    return BINARY_ENVELOPE_MAGIC + iv + ct_and_tag
+
+
+def decrypt_binary_blob(payload: bytes) -> bytes:
+    """Decrypts AES-256-GCM binary envelopes; passes legacy plaintext blobs through."""
+    if not payload:
+        return b""
+    if not payload.startswith(BINARY_ENVELOPE_MAGIC):
+        return payload
+    body = payload[len(BINARY_ENVELOPE_MAGIC) :]
+    if len(body) < 12 + 16:
+        raise ValueError("Corrupted encrypted document blob")
+    iv = body[:12]
+    ct_and_tag = body[12:]
+    key = _resolve_encryption_key()
+    return AESGCM(key).decrypt(iv, ct_and_tag, None)
 
 
 def format_dob_to_vault_password(dob: str) -> str:

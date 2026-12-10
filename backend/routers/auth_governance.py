@@ -28,8 +28,7 @@ from backend.hris_logic import (
     encrypt_sensitive_field,
     format_dob_to_vault_password,
     hash_vault_password,
-    is_valid_gstin,
-    is_valid_tan,
+    is_valid_company_reg_ids_for_profile,
     mask_bank_account_number,
     mask_uan_number,
     validate_bulk_import_rows,
@@ -177,7 +176,7 @@ def get_company_settings() -> dict[str, Any]:
         """
     )
     if row:
-        return row
+        return {**row, "countryProfile": get_settings().country_profile}
     return {
         "id": 1,
         "companyName": "Kestrel HR",
@@ -187,6 +186,7 @@ def get_company_settings() -> dict[str, Any]:
         "tanNumber": "BLRK14829D",
         "pfEstablishmentCode": "PY/KRN/0094821/000",
         "brandAccentColor": "#1d4ed8",
+        "countryProfile": get_settings().country_profile,
         "updatedAt": now_utc_iso(),
     }
 
@@ -457,7 +457,14 @@ def forgot_password(payload: ForgotPasswordPayload, request: Request) -> dict[st
                 (token_hash, int(user_row["user_id"]), expires_mysql),
             )
         reset_url = f"{settings.app_base_url.rstrip('/')}/reset-password?token={raw_token}"
-        subj, html = build_password_reset_email(user_row["display_name"], raw_token, reset_url)
+        company = get_company_settings()
+        subj, html = build_password_reset_email(
+            user_row["display_name"],
+            raw_token,
+            reset_url,
+            company_name=company["companyName"],
+            accent_color=company["brandAccentColor"],
+        )
         enqueue_job("SEND_EMAIL", {"to_email": user_row["email"], "subject": subj, "html_body": html})
         process_pending_jobs(limit=5)
         if not settings.is_production:
@@ -739,11 +746,14 @@ def create_user_account(
         new_uid = int(cursor.lastrowid)
 
     settings = get_settings()
+    company = get_company_settings()
     subj, html = build_welcome_email(
         payload.displayName.strip(),
         email,
         temp_pw,
         f"{settings.app_base_url.rstrip('/')}/login",
+        company_name=company["companyName"],
+        accent_color=company["brandAccentColor"],
     )
     enqueue_job("SEND_EMAIL", {"to_email": email, "subject": subj, "html_body": html})
     process_pending_jobs(limit=5)
@@ -1007,8 +1017,16 @@ def commit_bulk_import(
             imported_codes.append(row["employeeCode"])
 
     login_url = f"{settings.app_base_url.rstrip('/')}/login"
+    company = get_company_settings()
     for holder, em, temp_pw in welcome_jobs:
-        subj, html = build_welcome_email(holder, em, temp_pw, login_url)
+        subj, html = build_welcome_email(
+            holder,
+            em,
+            temp_pw,
+            login_url,
+            company_name=company["companyName"],
+            accent_color=company["brandAccentColor"],
+        )
         enqueue_job("SEND_EMAIL", {"to_email": em, "subject": subj, "html_body": html})
 
     result = {
@@ -1048,16 +1066,10 @@ def update_company_settings(
 ) -> dict[str, Any]:
     gstin = payload.gstin.strip().upper()
     tan = payload.tanNumber.strip().upper()
-    if not is_valid_gstin(gstin):
-        raise HTTPException(
-            status_code=400,
-            detail="GSTIN must be a valid 15-character Indian GSTIN (e.g., 29AABCK4821F1Z5)",
-        )
-    if not is_valid_tan(tan):
-        raise HTTPException(
-            status_code=400,
-            detail="TAN must be a valid 10-character Indian TAN (e.g., BLRK14829D)",
-        )
+    country_profile = get_settings().country_profile
+    valid_reg, reg_err = is_valid_company_reg_ids_for_profile(gstin, tan, country_profile)
+    if not valid_reg:
+        raise HTTPException(status_code=400, detail=reg_err or "Invalid company tax registration ID.")
     if not re.match(r"^#[0-9a-fA-F]{6}$", payload.brandAccentColor.strip()):
         raise HTTPException(status_code=400, detail="Brand accent color must be a valid 6-digit hex code.")
 

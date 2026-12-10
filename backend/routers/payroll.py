@@ -24,8 +24,8 @@ from backend.hris_logic import (
     calculate_compensation,
     encrypt_sensitive_field,
     estimate_annual_indian_tds,
-    is_valid_ifsc_code,
-    is_valid_pan_number,
+    is_valid_bank_routing_for_profile,
+    is_valid_tax_id_for_profile,
     is_valid_uan_number,
     mask_bank_account_number,
     mask_uan_number,
@@ -492,20 +492,29 @@ def upsert_salary_structure(
     request: Request,
     user: dict[str, Any] = Depends(require_roles("SUPER_ADMIN", "HR_MANAGER")),
 ) -> dict[str, Any]:
+    country_profile = get_settings().country_profile
     ifsc = payload.ifscRoutingCode.strip().upper()
-    if not is_valid_ifsc_code(ifsc):
-        raise HTTPException(
-            status_code=400,
-            detail="IFSC Code must be 11 uppercase characters (e.g., HDFC0001234)",
+    if not is_valid_bank_routing_for_profile(ifsc, country_profile):
+        msg = (
+            "IFSC Code must be 11 uppercase characters (e.g., HDFC0001234)"
+            if country_profile == "IN"
+            else "Bank routing code must be a valid 9-digit US ABA routing number"
+            if country_profile == "US"
+            else "Bank routing code must be a valid IFSC, US ABA routing number, or 6–20 character code"
         )
+        raise HTTPException(status_code=400, detail=msg)
     if payload.accountNumber and not re.match(r"^\d{6,20}$", payload.accountNumber.strip()):
         raise HTTPException(status_code=400, detail="Account number must be 6 to 20 digits")
-    if payload.taxPanSsn and not is_valid_pan_number(payload.taxPanSsn):
-        raise HTTPException(
-            status_code=400,
-            detail="PAN must be 10 uppercase characters (e.g., ABCDE1234F)",
+    if payload.taxPanSsn and not is_valid_tax_id_for_profile(payload.taxPanSsn, country_profile):
+        msg = (
+            "PAN must be 10 uppercase characters (e.g., ABCDE1234F)"
+            if country_profile == "IN"
+            else "Tax ID must be a valid US SSN (XXX-XX-XXXX) or EIN (XX-XXXXXXX)"
+            if country_profile == "US"
+            else "Tax ID must be a valid PAN, SSN/EIN, or 5–20 character identifier"
         )
-    if payload.uanNumber and not is_valid_uan_number(payload.uanNumber):
+        raise HTTPException(status_code=400, detail=msg)
+    if country_profile == "IN" and payload.uanNumber and not is_valid_uan_number(payload.uanNumber):
         raise HTTPException(status_code=400, detail="UAN / PF number must be exactly 12 digits")
 
     computed = calculate_compensation(
