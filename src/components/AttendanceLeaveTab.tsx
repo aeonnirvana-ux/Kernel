@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, XCircle, Clock, CalendarPlus } from 'lucide-react';
+import { Check, XCircle, Clock, CalendarPlus, Ban } from 'lucide-react';
 import { apiRequest, formatEnumLabel } from '../lib/api';
 import type {
   AttendanceLog,
@@ -28,6 +28,7 @@ export function AttendanceLeaveTab({
   onNotify,
 }: AttendanceLeaveTabProps) {
   const isEmployee = currentUser.role === 'EMPLOYEE';
+  const isHrAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'HR_MANAGER';
   const canReviewLeaves = currentUser.role !== 'EMPLOYEE';
   const [subTab, setSubTab] = useState<SubTab>('attendance');
   const [attendanceLogs, setAttendanceLogs] = useState<AttendanceLog[]>([]);
@@ -191,6 +192,33 @@ export function AttendanceLeaveTab({
       await loadData();
     } catch (err) {
       onNotify('error', 'Decision failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleCancelLeave = async (req: LeaveRequest) => {
+    const label =
+      req.status === 'APPROVED'
+        ? `Cancel approved leave for ${req.employeeName} and refund ${req.daysCount} day(s) to balance?`
+        : `Cancel pending leave request for ${req.employeeName}?`;
+    if (!window.confirm(label)) return;
+    try {
+      const res = await apiRequest<{ status: string; refundedDays: number }>(
+        `/api/leaves/requests/${req.id}/cancel`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'Cancelled via HRIS portal' }),
+        }
+      );
+      onNotify(
+        'success',
+        'Leave request cancelled',
+        res.refundedDays > 0
+          ? `Refunded ${res.refundedDays} day(s) back to ${req.employeeName}'s leave balance.`
+          : `Request #${req.id} has been withdrawn.`
+      );
+      await loadData();
+    } catch (err) {
+      onNotify('error', 'Cancellation failed', err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -419,25 +447,47 @@ export function AttendanceLeaveTab({
                         <StatusBadge status={req.status} />
                       </td>
                       <td className="px-5 py-3.5 text-right">
-                        {req.status === 'PENDING' && canReviewLeaves ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDecisionTarget(req);
-                              setManagerRemarks('');
-                            }}
-                            aria-label={`Review leave request from ${req.employeeName}`}
-                            className="rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
-                          >
-                            Review Request
-                          </button>
-                        ) : req.status === 'PENDING' ? (
-                          <span className="text-xs text-amber-700 font-medium">Awaiting Approval</span>
-                        ) : (
-                          <span className="text-xs text-slate-400">
-                            {req.reviewerName ? `By ${req.reviewerName}` : 'Processed'}
-                          </span>
-                        )}
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {req.status === 'PENDING' && canReviewLeaves && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDecisionTarget(req);
+                                setManagerRemarks('');
+                              }}
+                              aria-label={`Review leave request from ${req.employeeName}`}
+                              className="rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
+                            >
+                              Review Request
+                            </button>
+                          )}
+                          {((req.status === 'PENDING' &&
+                            (isHrAdmin || currentUser.employeeId === req.employeeId)) ||
+                            (req.status === 'APPROVED' && isHrAdmin)) && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCancelLeave(req)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 whitespace-nowrap"
+                            >
+                              <Ban className="h-3.5 w-3.5" />
+                              {req.status === 'APPROVED' ? 'Cancel & Refund' : 'Cancel'}
+                            </button>
+                          )}
+                          {req.status === 'PENDING' &&
+                            !canReviewLeaves &&
+                            currentUser.employeeId !== req.employeeId && (
+                              <span className="text-xs text-amber-700 font-medium">Awaiting Approval</span>
+                            )}
+                          {(req.status === 'REJECTED' || req.status === 'CANCELLED') && (
+                            <span className="text-xs text-slate-400">
+                              {req.status === 'CANCELLED'
+                                ? 'Cancelled'
+                                : req.reviewerName
+                                ? `By ${req.reviewerName}`
+                                : 'Processed'}
+                            </span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -616,7 +666,7 @@ export function AttendanceLeaveTab({
         open={leaveDrawerOpen}
         onClose={() => setLeaveDrawerOpen(false)}
         title="Submit Leave Request"
-        subtitle="Leave balance availability is verified before adding to the approval queue."
+        subtitle="Weekends & company holidays are excluded automatically, and overlapping requests are prevented."
       >
         <form onSubmit={(e) => void handleSubmitLeave(e)} className="space-y-4">
           <div>

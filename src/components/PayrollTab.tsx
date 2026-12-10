@@ -14,10 +14,14 @@ import {
   FileText,
   Printer,
   X,
+  Mail,
+  FileSpreadsheet,
+  FileDown,
+  BadgeCheck,
 } from 'lucide-react';
 import {
-  apiFetchRaw,
   apiRequest,
+  downloadAuthenticatedFile,
   formatEnumLabel,
   formatInr,
   formatInrPrecise,
@@ -34,6 +38,8 @@ import type {
   ReimbursementCategory,
   ReimbursementClaim,
   SalaryStructure,
+  TaxDeclaration,
+  TaxEstimate,
 } from '../types/hris';
 import { EmptyState, SlideDrawer, StatusBadge, TableSkeleton } from './ui';
 import { CompensationSetupModal } from './CompensationSetupModal';
@@ -52,6 +58,9 @@ interface MyTaxSummaryResponse {
   ytdGross: number;
   ytdDeductions: number;
   ytdNet: number;
+  fiscalYear?: string;
+  taxDeclaration?: TaxDeclaration | null;
+  taxEstimate?: TaxEstimate | null;
   structure: {
     baseSalary: number;
     hra: number;
@@ -68,7 +77,7 @@ interface MyTaxSummaryResponse {
   } | null;
 }
 
-type SubTab = 'structures' | 'payslips' | 'reimbursements';
+type SubTab = 'structures' | 'payslips' | 'reimbursements' | 'tax';
 
 interface DisbursementSummaryResponse {
   month: number;
@@ -79,6 +88,7 @@ interface DisbursementSummaryResponse {
   disbursedCount: number;
   totalDisbursedAmount: number;
   skippedUnverifiedCount: number;
+  skippedUnapprovedCount?: number;
   skippedAlreadyDisbursedCount: number;
   failedCount: number;
 }
@@ -102,14 +112,28 @@ export function PayrollTab({
 
   const [runMonth, setRunMonth] = useState(12);
   const [runYear, setRunYear] = useState(2026);
+  const [requireApproval, setRequireApproval] = useState(false);
   const [runningBatch, setRunningBatch] = useState(false);
+  const [approvingBatch, setApprovingBatch] = useState(false);
+  const [emailingBatch, setEmailingBatch] = useState(false);
 
-  // Dual Disbursement Engine controls
+  // Dual Disbursement Engine & Statutory Export controls
   const [payoutMode, setPayoutMode] = useState<PayoutMode>('IMPS');
   const [disbursingGateway, setDisbursingGateway] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [exportingStat, setExportingStat] = useState<string | null>(null);
   const [periodFilterOnly, setPeriodFilterOnly] = useState(false);
   const [lastDisbursement, setLastDisbursement] = useState<DisbursementSummaryResponse | null>(null);
+
+  // Tax Declarations & Form 16 state
+  const [taxDeclarations, setTaxDeclarations] = useState<TaxDeclaration[]>([]);
+  const [taxRegime, setTaxRegime] = useState<'NEW' | 'OLD'>('NEW');
+  const [tax80c, setTax80c] = useState('0');
+  const [tax80d, setTax80d] = useState('0');
+  const [taxHra, setTaxHra] = useState('0');
+  const [taxOther, setTaxOther] = useState('0');
+  const [taxEmpId, setTaxEmpId] = useState('');
+  const [savingTax, setSavingTax] = useState(false);
 
   // Employee Compensation & Bank Account Setup Modal state
   const [setupModalOpen, setSetupModalOpen] = useState(false);
@@ -136,20 +160,29 @@ export function PayrollTab({
         ]);
         setPayslips(p);
         setTaxSummary(summary);
+        if (summary.taxDeclaration) {
+          setTaxRegime(summary.taxDeclaration.taxRegime);
+          setTax80c(String(summary.taxDeclaration.section80c));
+          setTax80d(String(summary.taxDeclaration.section80d));
+          setTaxHra(String(summary.taxDeclaration.hraExemption));
+          setTaxOther(String(summary.taxDeclaration.otherExemptions));
+        }
         setClaims(r);
         setStructures([]);
         setGatewayStatus(null);
       } else {
-        const [s, p, r, gw] = await Promise.all([
+        const [s, p, r, gw, decls] = await Promise.all([
           apiRequest<SalaryStructure[]>('/api/payroll/structures'),
           apiRequest<Payslip[]>('/api/payroll/payslips'),
           apiRequest<ReimbursementClaim[]>('/api/payroll/reimbursements'),
           apiRequest<PayoutGatewayStatus>('/api/payroll/gateway-status'),
+          apiRequest<TaxDeclaration[]>('/api/payroll/tax-declarations'),
         ]);
         setStructures(s);
         setPayslips(p);
         setClaims(r);
         setGatewayStatus(gw);
+        setTaxDeclarations(decls);
       }
     } catch (err) {
       onNotify('error', 'Failed to load payroll data', err instanceof Error ? err.message : undefined);
@@ -177,14 +210,21 @@ export function PayrollTab({
   const handleRunBatch = async () => {
     setRunningBatch(true);
     try {
-      const res = await apiRequest<{ createdCount: number; skippedCount: number }>('/api/payroll/run', {
+      const res = await apiRequest<{
+        createdCount: number;
+        skippedCount: number;
+        reimbursementsFolded?: number;
+        approvalStatus?: string;
+      }>('/api/payroll/run', {
         method: 'POST',
-        body: JSON.stringify({ month: runMonth, year: runYear }),
+        body: JSON.stringify({ month: runMonth, year: runYear, requireApproval }),
       });
       onNotify(
         'success',
         `Payroll batch executed (${MONTH_NAMES[runMonth - 1]} ${runYear})`,
-        `${res.createdCount} draft payslip(s) generated with bank & PAN details, ${res.skippedCount} already existed.`
+        `${res.createdCount} LOP/policy-calculated payslip(s) generated${
+          res.reimbursementsFolded ? ` · ${res.reimbursementsFolded} reimbursement(s) folded` : ''
+        }${res.approvalStatus === 'PENDING_APPROVAL' ? ' · Awaiting Maker-Checker approval' : ''}.`
       );
       setSubTab('payslips');
       setPeriodFilterOnly(true);
@@ -193,6 +233,139 @@ export function PayrollTab({
       onNotify('error', 'Payroll batch failed', err instanceof Error ? err.message : undefined);
     } finally {
       setRunningBatch(false);
+    }
+  };
+
+  const handleApproveBatch = async () => {
+    let totpCode: string | undefined;
+    if (currentUser.totpEnabled) {
+      const input = window.prompt('Enter your 6-digit 2FA authenticator code to approve this payroll batch:');
+      if (!input) return;
+      totpCode = input.trim();
+    }
+    setApprovingBatch(true);
+    try {
+      const res = await apiRequest<{ updatedCount: number }>('/api/payroll/payslips/approve', {
+        method: 'POST',
+        body: JSON.stringify({ month: runMonth, year: runYear, decision: 'APPROVED', totpCode }),
+      });
+      onNotify(
+        'success',
+        'Payroll batch approved',
+        `${res.updatedCount} payslip(s) unlocked for gateway disbursement.`
+      );
+      await loadPayroll();
+    } catch (err) {
+      onNotify('error', 'Approval failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setApprovingBatch(false);
+    }
+  };
+
+  const handleEmailPayslipsBatch = async () => {
+    setEmailingBatch(true);
+    try {
+      const res = await apiRequest<{ queued: number; processed: number }>(
+        '/api/payroll/payslips/email-batch',
+        {
+          method: 'POST',
+          body: JSON.stringify({ month: runMonth, year: runYear }),
+        }
+      );
+      onNotify(
+        'success',
+        'Payslip notifications sent',
+        `Queued ${res.queued} payslip email(s) (${res.processed} delivered).`
+      );
+    } catch (err) {
+      onNotify('error', 'Email dispatch failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setEmailingBatch(false);
+    }
+  };
+
+  const handleDownloadPayslipPdf = async (p: Payslip) => {
+    try {
+      const mm = String(p.month).padStart(2, '0');
+      const fname = await downloadAuthenticatedFile(
+        `/api/payroll/payslips/${p.id}/pdf`,
+        `Payslip_${p.employeeCode}_${p.year}_${mm}.pdf`
+      );
+      onNotify('success', 'Official Payslip PDF downloaded', fname);
+    } catch (err) {
+      onNotify('error', 'PDF download failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleDownloadStatutory = async (kind: 'epf' | 'esic') => {
+    setExportingStat(kind);
+    try {
+      const mm = String(runMonth).padStart(2, '0');
+      const path =
+        kind === 'epf'
+          ? `/api/payroll/export-epf-ecr?month=${runMonth}&year=${runYear}`
+          : `/api/payroll/export-esic-csv?month=${runMonth}&year=${runYear}`;
+      const fallback = kind === 'epf' ? `EPFO_ECR_${runYear}_${mm}.txt` : `ESIC_Return_${runYear}_${mm}.csv`;
+      const fname = await downloadAuthenticatedFile(path, fallback);
+      onNotify(
+        'success',
+        kind === 'epf' ? 'EPFO ECR return downloaded' : 'ESIC contribution CSV downloaded',
+        fname
+      );
+    } catch (err) {
+      onNotify('error', 'Statutory export failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setExportingStat(null);
+    }
+  };
+
+  const handleDownloadForm16 = async (empId: number, empCode?: string) => {
+    try {
+      const fname = await downloadAuthenticatedFile(
+        `/api/payroll/form16/${empId}/pdf`,
+        `Form16_${empCode || empId}.pdf`
+      );
+      onNotify('success', 'Form 16 (Part B) PDF downloaded', fname);
+    } catch (err) {
+      onNotify('error', 'Form 16 download failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleSaveTaxDeclaration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetEmpId = isEmployeeSelfService
+      ? currentUser.employeeId
+      : Number(taxEmpId || activeEmployees[0]?.id || 0);
+    if (!targetEmpId) {
+      onNotify('error', 'Select an employee first');
+      return;
+    }
+    setSavingTax(true);
+    try {
+      const res = await apiRequest<TaxDeclaration>('/api/payroll/tax-declarations', {
+        method: 'PUT',
+        body: JSON.stringify({
+          employeeId: targetEmpId,
+          taxRegime,
+          section80c: Number(tax80c) || 0,
+          section80d: Number(tax80d) || 0,
+          hraExemption: Number(taxHra) || 0,
+          otherExemptions: Number(taxOther) || 0,
+          verificationStatus: isEmployeeSelfService ? undefined : 'VERIFIED',
+        }),
+      });
+      onNotify(
+        'success',
+        'Tax declaration saved',
+        res.taxEstimate
+          ? `${res.taxRegime} Regime · Est. Monthly TDS: ${formatInr(res.taxEstimate.monthlyTds)}`
+          : undefined
+      );
+      await loadPayroll();
+    } catch (err) {
+      onNotify('error', 'Failed to save tax declaration', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingTax(false);
     }
   };
 
@@ -253,31 +426,12 @@ export function PayrollTab({
     setExportingCsv(true);
     try {
       const url = `/api/payroll/export-neft-csv?month=${runMonth}&year=${runYear}&mode=NEFT`;
-      const response = await apiFetchRaw(url);
-      if (!response.ok) {
-        let errText = `Export failed (${response.status})`;
-        try {
-          const data = (await response.json()) as { error?: string };
-          if (data.error) errText = data.error;
-        } catch {
-          // ignore
-        }
-        throw new Error(errText);
-      }
-      const csvText = await response.text();
       const mm = String(runMonth).padStart(2, '0');
       const safePrefix = (companySettings.companyName || 'KestrelHR').replace(/[^a-zA-Z0-9]+/g, '');
-      const filename = `${safePrefix}-NEFT-Bulk-Upload-${runYear}-${mm}.csv`;
-      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(blobUrl);
-
+      const filename = await downloadAuthenticatedFile(
+        url,
+        `${safePrefix}-NEFT-Bulk-Upload-${runYear}-${mm}.csv`
+      );
       onNotify(
         'success',
         'Corporate Bank NEFT CSV downloaded',
@@ -349,9 +503,13 @@ export function PayrollTab({
     (s) => s.bankVerificationStatus === 'PENNY_DROP_VERIFIED'
   ).length;
   const periodPayslips = payslips.filter((p) => p.month === runMonth && p.year === runYear);
+  const pendingApprovalCount = periodPayslips.filter(
+    (p) => p.approvalStatus === 'PENDING_APPROVAL'
+  ).length;
   const eligibleVerifiedPendingCount = periodPayslips.filter(
     (p) =>
       p.bankVerificationStatus === 'PENNY_DROP_VERIFIED' &&
+      (p.approvalStatus ?? 'APPROVED') === 'APPROVED' &&
       (p.disbursementStatus === 'PENDING' || p.disbursementStatus === 'REVERSED')
   ).length;
   const displayedPayslips = periodFilterOnly ? periodPayslips : payslips;
@@ -389,14 +547,21 @@ export function PayrollTab({
 
           <div className="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
             <div className="flex items-start justify-between border-b-2 border-slate-900 pb-4">
-              <div>
-                <p className="font-display text-lg font-bold text-slate-950">
-                  {companySettings.companyName}
-                </p>
-                <p className="text-xs text-slate-500">{companySettings.legalEntityName}</p>
-                <p className="mt-0.5 text-[11px] text-slate-400">
-                  GSTIN: {companySettings.gstin} · PF Code: {companySettings.pfEstablishmentCode}
-                </p>
+              <div className="flex items-center gap-3.5">
+                <img
+                  src="/company-logo.png"
+                  alt={`${companySettings.companyName} logo`}
+                  className="h-10 w-auto object-contain shrink-0"
+                />
+                <div>
+                  <p className="font-display text-lg font-bold text-slate-950">
+                    {companySettings.companyName}
+                  </p>
+                  <p className="text-xs text-slate-500">{companySettings.legalEntityName}</p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    GSTIN: {companySettings.gstin} · PF Code: {companySettings.pfEstablishmentCode}
+                  </p>
+                </div>
               </div>
               <div className="text-right font-mono text-xs text-slate-600">
                 <p className="font-semibold text-slate-900">
@@ -472,11 +637,19 @@ export function PayrollTab({
             </button>
             <button
               type="button"
+              onClick={() => void handleDownloadPayslipPdf(previewPayslip)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+            >
+              <FileDown className="h-3.5 w-3.5" />
+              Official PDF
+            </button>
+            <button
+              type="button"
               onClick={() => window.print()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800"
             >
               <Printer className="h-3.5 w-3.5" />
-              Print / Save PDF
+              Print
             </button>
           </div>
         </div>
@@ -533,7 +706,21 @@ export function PayrollTab({
                   Encrypted at rest via AES-256-GCM. Contact HR to update bank or PAN records.
                 </p>
               </div>
-              <StatusBadge status={taxSummary.structure.bankVerificationStatus} />
+              <div className="flex items-center gap-2">
+                {currentUser.employeeId && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleDownloadForm16(currentUser.employeeId!, currentUser.employeeCode ?? undefined)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    <FileDown className="h-3.5 w-3.5" />
+                    Form 16 PDF
+                  </button>
+                )}
+                <StatusBadge status={taxSummary.structure.bankVerificationStatus} />
+              </div>
             </div>
             <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4 text-xs">
               <div>
@@ -621,14 +808,24 @@ export function PayrollTab({
                         )}
                       </td>
                       <td className="px-5 py-3.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewPayslip(p)}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                        >
-                          <Printer className="h-3.5 w-3.5 text-slate-500" />
-                          View / Print
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadPayslipPdf(p)}
+                            className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap"
+                          >
+                            <FileDown className="h-3.5 w-3.5" />
+                            PDF
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewPayslip(p)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            <Printer className="h-3.5 w-3.5 text-slate-500" />
+                            View
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -636,6 +833,80 @@ export function PayrollTab({
               </table>
             </div>
           )}
+        </div>
+
+        {/* Employee Self-Service Tax Regime & Investment Declaration */}
+        <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Income Tax Regime & Investment Declaration (FY {taxSummary?.fiscalYear ?? '2026-27'})
+              </h3>
+              <p className="text-xs text-slate-500">
+                Select Old vs New regime and declare Section 80C / 80D / HRA deductions for monthly TDS computation.
+              </p>
+            </div>
+            {taxSummary?.taxEstimate && (
+              <span className="rounded-full bg-blue-50 border border-blue-200 px-3 py-1 font-mono text-xs font-semibold text-blue-800">
+                Est. Monthly TDS: {formatInr(taxSummary.taxEstimate.monthlyTds)}
+              </span>
+            )}
+          </div>
+          <form onSubmit={(e) => void handleSaveTaxDeclaration(e)} className="grid grid-cols-1 gap-3 sm:grid-cols-5 items-end">
+            <div>
+              <label className="block text-xs font-medium text-slate-700">Tax Regime</label>
+              <select
+                value={taxRegime}
+                onChange={(e) => setTaxRegime(e.target.value as 'NEW' | 'OLD')}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium"
+              >
+                <option value="NEW">New Regime (Default)</option>
+                <option value="OLD">Old Regime (80C/HRA)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700">Sec 80C (₹)</label>
+              <input
+                type="number"
+                min={0}
+                max={150000}
+                value={tax80c}
+                onChange={(e) => setTax80c(e.target.value)}
+                disabled={taxRegime === 'NEW'}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs disabled:bg-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700">Sec 80D Health (₹)</label>
+              <input
+                type="number"
+                min={0}
+                max={100000}
+                value={tax80d}
+                onChange={(e) => setTax80d(e.target.value)}
+                disabled={taxRegime === 'NEW'}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs disabled:bg-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700">HRA Exemption (₹)</label>
+              <input
+                type="number"
+                min={0}
+                value={taxHra}
+                onChange={(e) => setTaxHra(e.target.value)}
+                disabled={taxRegime === 'NEW'}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs disabled:bg-slate-100"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingTax}
+              className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+            >
+              {savingTax ? 'Saving...' : 'Save Declaration'}
+            </button>
+          </form>
         </div>
 
         {renderPayslipModal()}
@@ -696,6 +967,15 @@ export function PayrollTab({
             <option value={2026}>2026</option>
             <option value={2027}>2027</option>
           </select>
+          <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={requireApproval}
+              onChange={(e) => setRequireApproval(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+            />
+            Maker-Checker Approval
+          </label>
           <button
             type="button"
             disabled={runningBatch}
@@ -743,6 +1023,17 @@ export function PayrollTab({
             }`}
           >
             Reimbursements ({claims.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'tax'}
+            onClick={() => setSubTab('tax')}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'tax' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Tax & Form 16 ({taxDeclarations.length})
           </button>
         </div>
 
@@ -895,6 +1186,18 @@ export function PayrollTab({
                   <option value="RTGS">RTGS</option>
                 </select>
 
+                {pendingApprovalCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={approvingBatch}
+                    onClick={() => void handleApproveBatch()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <BadgeCheck className="h-3.5 w-3.5" />
+                    {approvingBatch ? 'Approving...' : `Approve Batch (${pendingApprovalCount})`}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={disbursingGateway || periodPayslips.length === 0}
@@ -918,19 +1221,44 @@ export function PayrollTab({
                   type="button"
                   disabled={exportingCsv || periodPayslips.length === 0}
                   onClick={() => void handleDownloadNeftCsv()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap transition-colors"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap transition-colors"
                 >
                   {exportingCsv ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Exporting...
-                    </>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <>
-                      <Download className="h-3.5 w-3.5" />
-                      Download Bank NEFT CSV
-                    </>
+                    <Download className="h-3.5 w-3.5" />
                   )}
+                  NEFT CSV
+                </button>
+
+                <button
+                  type="button"
+                  disabled={exportingStat === 'epf' || periodPayslips.length === 0}
+                  onClick={() => void handleDownloadStatutory('epf')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-indigo-600" />
+                  EPF ECR
+                </button>
+
+                <button
+                  type="button"
+                  disabled={exportingStat === 'esic' || periodPayslips.length === 0}
+                  onClick={() => void handleDownloadStatutory('esic')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-teal-600" />
+                  ESIC CSV
+                </button>
+
+                <button
+                  type="button"
+                  disabled={emailingBatch || periodPayslips.length === 0}
+                  onClick={() => void handleEmailPayslipsBatch()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Mail className="h-3.5 w-3.5 text-blue-600" />
+                  {emailingBatch ? 'Emailing...' : 'Email Payslips'}
                 </button>
               </div>
             </div>
@@ -1063,10 +1391,22 @@ export function PayrollTab({
                           <div className="text-[11px] text-slate-400">
                             Gross {formatInr(p.grossEarnings)} · -{formatInr(p.totalDeductions)}
                           </div>
+                          {((p.lopDays ?? 0) > 0 || (p.reimbursementAmount ?? 0) > 0) && (
+                            <div className="text-[10px] text-slate-500">
+                              {(p.lopDays ?? 0) > 0 ? `LOP ${p.lopDays}d` : ''}
+                              {(p.lopDays ?? 0) > 0 && (p.reimbursementAmount ?? 0) > 0 ? ' · ' : ''}
+                              {(p.reimbursementAmount ?? 0) > 0
+                                ? `+Reimb ${formatInr(p.reimbursementAmount!)}`
+                                : ''}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <StatusBadge status={p.disbursementStatus} />
+                            {p.approvalStatus === 'PENDING_APPROVAL' && (
+                              <StatusBadge status="PENDING_APPROVAL" label="Needs Approval" />
+                            )}
                             <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
                               {p.payoutMode}
                             </span>
@@ -1084,32 +1424,40 @@ export function PayrollTab({
                           )}
                         </td>
                         <td className="px-4 py-3.5 text-right">
-                          {p.disbursementStatus === 'PROCESSED' || p.paymentStatus === 'PAID' ? (
-                            <div className="text-right">
-                              <span className="inline-block font-mono text-xs font-medium text-emerald-700">
-                                Settled
-                              </span>
-                              <div className="font-mono text-[11px] text-slate-400">
-                                {(p.disbursedAt ?? p.paidAt)?.slice(0, 10) ?? 'Recorded'}
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadPayslipPdf(p)}
+                              title="Download Official Payslip PDF"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                              <FileDown className="h-3.5 w-3.5 text-blue-600" />
+                              PDF
+                            </button>
+                            {p.disbursementStatus === 'PROCESSED' || p.paymentStatus === 'PAID' ? (
+                              <div className="text-right">
+                                <span className="inline-block font-mono text-xs font-medium text-emerald-700">
+                                  Settled
+                                </span>
                               </div>
-                            </div>
-                          ) : p.paymentStatus === 'DRAFT' ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleTransitionPayslip(p.id, 'PROCESSED')}
-                              className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap"
-                            >
-                              Mark Processed
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void handleTransitionPayslip(p.id, 'PAID')}
-                              className="rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700 whitespace-nowrap"
-                            >
-                              Mark Paid
-                            </button>
-                          )}
+                            ) : p.paymentStatus === 'DRAFT' ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleTransitionPayslip(p.id, 'PROCESSED')}
+                                className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap"
+                              >
+                                Mark Processed
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleTransitionPayslip(p.id, 'PAID')}
+                                className="rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700 whitespace-nowrap"
+                              >
+                                Mark Paid
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1197,6 +1545,153 @@ export function PayrollTab({
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Sub-tab 4: Indian Income Tax Declarations & Form 16 PDFs */}
+      {subTab === 'tax' && (
+        <div className="space-y-4">
+          <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Record / Verify Employee Tax Declaration
+              </h3>
+              <p className="text-xs text-slate-500">
+                Controls automated Indian monthly TDS computation (New vs Old regime) during payroll runs.
+              </p>
+            </div>
+            <form
+              onSubmit={(e) => void handleSaveTaxDeclaration(e)}
+              className="grid grid-cols-1 gap-3 sm:grid-cols-6 items-end"
+            >
+              <div>
+                <label className="block text-xs font-medium text-slate-700">Employee</label>
+                <select
+                  value={taxEmpId || (activeEmployees[0] ? String(activeEmployees[0].id) : '')}
+                  onChange={(e) => setTaxEmpId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                >
+                  {activeEmployees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.firstName} {emp.lastName} ({emp.employeeCode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">Regime</label>
+                <select
+                  value={taxRegime}
+                  onChange={(e) => setTaxRegime(e.target.value as 'NEW' | 'OLD')}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                >
+                  <option value="NEW">New Regime</option>
+                  <option value="OLD">Old Regime</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">80C (₹)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={150000}
+                  value={tax80c}
+                  onChange={(e) => setTax80c(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">80D (₹)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={tax80d}
+                  onChange={(e) => setTax80d(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">HRA (₹)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={taxHra}
+                  onChange={(e) => setTaxHra(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono text-xs"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingTax}
+                className="rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+              >
+                {savingTax ? 'Saving...' : 'Save & Verify'}
+              </button>
+            </form>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+            <div className="border-b border-slate-200 px-5 py-3.5 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Employee Tax Declarations & Form 16 (Part B)
+              </h3>
+              <span className="text-xs text-slate-500 font-mono">
+                {activeEmployees.length} active employees
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3">Employee</th>
+                    <th className="px-4 py-3">Regime & FY</th>
+                    <th className="px-4 py-3 text-right">80C / 80D / HRA</th>
+                    <th className="px-4 py-3">Verification</th>
+                    <th className="px-4 py-3 text-right">Form 16</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {activeEmployees.map((emp) => {
+                    const decl = taxDeclarations.find((d) => d.employeeId === emp.id);
+                    return (
+                      <tr key={emp.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3">
+                          <div className="font-medium text-slate-900">
+                            {emp.firstName} {emp.lastName}
+                          </div>
+                          <div className="font-mono text-xs text-slate-500">
+                            {emp.employeeCode} · {emp.departmentName}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 font-mono text-xs text-slate-700">
+                          {decl ? `${decl.taxRegime} (${decl.fiscalYear})` : 'NEW (Default)'}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs text-slate-600 tabular-nums">
+                          {decl
+                            ? `${formatInr(decl.section80c)} / ${formatInr(decl.section80d)} / ${formatInr(decl.hraExemption)}`
+                            : 'Standard Deduction'}
+                        </td>
+                        <td className="px-4 py-3">
+                          <StatusBadge status={decl?.verificationStatus ?? 'PENDING'} />
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadForm16(emp.id, emp.employeeCode)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            <FileDown className="h-3.5 w-3.5 text-blue-600" />
+                            Form 16 PDF
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 

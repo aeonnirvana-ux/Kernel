@@ -10,8 +10,9 @@ import {
   UserPlus,
   X,
   Eye,
+  FileDown,
 } from 'lucide-react';
-import { apiRequest, formatCurrency, formatEnumLabel } from '../lib/api';
+import { apiRequest, downloadAuthenticatedFile, formatCurrency, formatEnumLabel } from '../lib/api';
 import type {
   CompanyLevel,
   CompanySettings,
@@ -239,6 +240,33 @@ export function OfferLettersSection({
     }
   };
 
+  const handleDownloadOfferPdf = async (offer: OfferLetter) => {
+    try {
+      const fname = await downloadAuthenticatedFile(
+        `/api/offers/${offer.id}/pdf`,
+        `${offer.offerId}.pdf`
+      );
+      onNotify('success', 'Official Offer Letter PDF downloaded', fname);
+    } catch (err) {
+      onNotify('error', 'PDF download failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleSendOfferEmail = async (offer: OfferLetter) => {
+    try {
+      await apiRequest(`/api/offers/${offer.id}/send`, { method: 'POST' });
+      onNotify(
+        'success',
+        'Offer letter sent via email',
+        `Dispatched ${offer.offerId} to ${offer.candidateEmail} and marked SENT.`
+      );
+      await fetchOffers();
+      onDataChanged();
+    } catch (err) {
+      onNotify('error', 'Email dispatch failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
   const handleConvertFromModal = async () => {
     let offerToConvert = editingOffer;
     if (!offerToConvert || offerToConvert.offerStatus !== 'ACCEPTED') {
@@ -417,14 +445,23 @@ export function OfferLettersSection({
                             Preview
                           </button>
 
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadOfferPdf(offer)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            <FileDown className="h-3.5 w-3.5 text-blue-600" />
+                            PDF
+                          </button>
+
                           {offer.offerStatus === 'DRAFT' && (
                             <button
                               type="button"
-                              onClick={() => void handleQuickStatus(offer, 'SENT')}
+                              onClick={() => void handleSendOfferEmail(offer)}
                               className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap"
                             >
                               <Send className="h-3 w-3" />
-                              Mark Sent
+                              Email & Send
                             </button>
                           )}
 
@@ -701,13 +738,20 @@ export function OfferLettersSection({
                 <div className="offer-letter-printable mx-auto max-w-2xl rounded-lg border border-slate-200 bg-white p-7 sm:p-9 shadow-sm text-slate-800">
                   {/* Letterhead */}
                   <div className="flex items-start justify-between border-b-2 border-slate-900 pb-5">
-                    <div>
-                      <p className="font-display text-xl font-bold tracking-tight text-slate-950">
-                        {companySettings.companyName}
-                      </p>
-                      <p className="mt-0.5 text-xs text-slate-500">
-                        {companySettings.legalEntityName} · {companySettings.registeredAddress}
-                      </p>
+                    <div className="flex items-center gap-3.5">
+                      <img
+                        src="/company-logo.png"
+                        alt={`${companySettings.companyName} logo`}
+                        className="h-10 w-auto object-contain shrink-0"
+                      />
+                      <div>
+                        <p className="font-display text-xl font-bold tracking-tight text-slate-950">
+                          {companySettings.companyName}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                          {companySettings.legalEntityName} · {companySettings.registeredAddress}
+                        </p>
+                      </div>
                     </div>
                     <div className="text-right font-mono text-xs text-slate-600">
                       <p className="font-semibold text-slate-900">

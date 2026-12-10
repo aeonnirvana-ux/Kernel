@@ -81,6 +81,36 @@ export async function apiRequest<T>(path: string, options?: RequestInit): Promis
   return data as T;
 }
 
+export async function downloadAuthenticatedFile(
+  path: string,
+  fallbackFilename: string
+): Promise<string> {
+  const response = await apiFetchRaw(path);
+  if (!response.ok) {
+    let errText = `Download failed (${response.status})`;
+    try {
+      const data = (await response.json()) as { error?: string };
+      if (data.error) errText = data.error;
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new Error(errText);
+  }
+  const cd = response.headers.get('Content-Disposition') || '';
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1]?.trim() || fallbackFilename;
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  return filename;
+}
+
 export function formatCurrency(amount: number): string {
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
@@ -133,6 +163,13 @@ const UPPERCASE_ACRONYMS = new Set([
   'RTGS',
   'UTR',
   'CSV',
+  'EPF',
+  'ESI',
+  'ESIC',
+  'ECR',
+  'LOP',
+  'PDF',
+  'TOTP',
 ]);
 
 export function formatEnumLabel(value: string): string {

@@ -12,21 +12,35 @@ import {
   AlertTriangle,
   Calendar,
   CheckCircle2,
+  Users,
+  FolderKanban,
+  Cpu,
+  Play,
+  UserPlus,
 } from 'lucide-react';
 import { apiFetchRaw, apiRequest, formatEnumLabel, formatInr } from '../lib/api';
 import type {
   AuditLogRecord,
+  AuthRole,
+  AuthUser,
+  BackgroundJobRecord,
   CompanySettings,
+  Department,
+  EmployeeSummary,
   HolidayItem,
   PolicyConfiguration,
   ToastMessage,
+  UserAccountRecord,
 } from '../types/hris';
-import { SectionCard } from './ui';
+import { SectionCard, StatusBadge } from './ui';
 
-type SettingsSubTab = 'company' | 'policies' | 'audit';
+type SettingsSubTab = 'company' | 'departments' | 'users' | 'policies' | 'jobs' | 'audit';
 
 interface SettingsGovernanceTabProps {
+  currentUser: AuthUser;
   companySettings: CompanySettings;
+  departments: Department[];
+  allEmployees: EmployeeSummary[];
   onCompanySettingsUpdated: (updated: CompanySettings) => void;
   onDataCleared: () => void;
   onNotify: (type: ToastMessage['type'], title: string, description?: string) => void;
@@ -57,12 +71,36 @@ const AUDIT_MODULES = [
 ];
 
 export const SettingsGovernanceTab: React.FC<SettingsGovernanceTabProps> = ({
+  currentUser,
   companySettings,
+  departments,
+  allEmployees,
   onCompanySettingsUpdated,
   onDataCleared,
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<SettingsSubTab>('company');
+
+  // Departments CRUD state
+  const [deptCode, setDeptCode] = useState('');
+  const [deptName, setDeptName] = useState('');
+  const [deptCostCenter, setDeptCostCenter] = useState('');
+  const [savingDept, setSavingDept] = useState(false);
+
+  // User Accounts Management state
+  const [users, setUsers] = useState<UserAccountRecord[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserRole, setNewUserRole] = useState<AuthRole>('EMPLOYEE');
+  const [newUserEmpId, setNewUserEmpId] = useState('');
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [lastTempPassword, setLastTempPassword] = useState<{ email: string; password: string } | null>(null);
+
+  // Background Jobs & Maintenance state
+  const [jobs, setJobs] = useState<BackgroundJobRecord[]>([]);
+  const [loadingJobs, setLoadingJobs] = useState(false);
+  const [runningJobs, setRunningJobs] = useState(false);
 
   // Sub-Tab A: Company Branding & Profile
   const [companyForm, setCompanyForm] = useState<CompanySettings>(companySettings);
@@ -119,6 +157,30 @@ export const SettingsGovernanceTab: React.FC<SettingsGovernanceTabProps> = ({
     }
   }, [auditModule, auditSearch, onNotify]);
 
+  const loadUsers = useCallback(async () => {
+    setLoadingUsers(true);
+    try {
+      const data = await apiRequest<UserAccountRecord[]>('/api/users');
+      setUsers(data);
+    } catch (err) {
+      onNotify('error', 'Failed to load user accounts', err instanceof Error ? err.message : undefined);
+    } finally {
+      setLoadingUsers(false);
+    }
+  }, [onNotify]);
+
+  const loadJobs = useCallback(async () => {
+    setLoadingJobs(true);
+    try {
+      const data = await apiRequest<BackgroundJobRecord[]>('/api/jobs?limit=50');
+      setJobs(data);
+    } catch (err) {
+      onNotify('error', 'Failed to load background jobs', err instanceof Error ? err.message : undefined);
+    } finally {
+      setLoadingJobs(false);
+    }
+  }, [onNotify]);
+
   useEffect(() => {
     void loadPolicies();
   }, [loadPolicies]);
@@ -126,8 +188,141 @@ export const SettingsGovernanceTab: React.FC<SettingsGovernanceTabProps> = ({
   useEffect(() => {
     if (subTab === 'audit') {
       void loadAuditLogs();
+    } else if (subTab === 'users') {
+      void loadUsers();
+    } else if (subTab === 'jobs') {
+      void loadJobs();
     }
-  }, [subTab, loadAuditLogs]);
+  }, [subTab, loadAuditLogs, loadUsers, loadJobs]);
+
+  const handleCreateDepartment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deptCode.trim() || !deptName.trim() || !deptCostCenter.trim()) return;
+    setSavingDept(true);
+    try {
+      await apiRequest('/api/departments', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: deptCode.trim().toUpperCase(),
+          name: deptName.trim(),
+          costCenter: deptCostCenter.trim().toUpperCase(),
+        }),
+      });
+      setDeptCode('');
+      setDeptName('');
+      setDeptCostCenter('');
+      onNotify('success', 'Department created');
+      onDataCleared();
+    } catch (err) {
+      onNotify('error', 'Failed to create department', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingDept(false);
+    }
+  };
+
+  const handleDeleteDepartment = async (dept: Department) => {
+    if (!window.confirm(`Archive unused department "${dept.name}" (${dept.code})?`)) return;
+    try {
+      await apiRequest(`/api/departments/${dept.id}`, { method: 'DELETE' });
+      onNotify('success', `Department ${dept.code} archived`);
+      onDataCleared();
+    } catch (err) {
+      onNotify('error', 'Cannot delete department', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingUser(true);
+    setLastTempPassword(null);
+    try {
+      const res = await apiRequest<{
+        user: AuthUser;
+        devTemporaryPassword?: string;
+      }>('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          displayName: newUserName.trim(),
+          email: newUserEmail.trim(),
+          role: newUserRole,
+          employeeId: newUserEmpId ? Number(newUserEmpId) : null,
+        }),
+      });
+      if (res.devTemporaryPassword) {
+        setLastTempPassword({ email: res.user.email, password: res.devTemporaryPassword });
+      }
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserEmpId('');
+      onNotify(
+        'success',
+        'User account provisioned',
+        `Welcome email queued for ${res.user.email} (password change required on first login).`
+      );
+      await loadUsers();
+    } catch (err) {
+      onNotify('error', 'User creation failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleToggleUserActive = async (u: UserAccountRecord) => {
+    try {
+      await apiRequest(`/api/users/${u.userId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !u.isActive }),
+      });
+      onNotify(
+        'success',
+        u.isActive ? `Deactivated ${u.email}` : `Reactivated ${u.email}`,
+        u.isActive ? 'All active login sessions were immediately revoked.' : undefined
+      );
+      await loadUsers();
+    } catch (err) {
+      onNotify('error', 'User update failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleUpdateUserRole = async (u: UserAccountRecord, role: AuthRole) => {
+    try {
+      await apiRequest(`/api/users/${u.userId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role }),
+      });
+      onNotify('success', `Updated role for ${u.displayName}`, formatEnumLabel(role));
+      await loadUsers();
+    } catch (err) {
+      onNotify('error', 'Role update failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleRunMaintenance = async (opts: {
+    runPruneSessions: boolean;
+    runExpireOffers: boolean;
+    runMonthlyLeaveAccrual: boolean;
+  }) => {
+    setRunningJobs(true);
+    try {
+      const res = await apiRequest<{ queued: string[]; processed: number; failed: number }>(
+        '/api/jobs/maintenance',
+        {
+          method: 'POST',
+          body: JSON.stringify(opts),
+        }
+      );
+      onNotify(
+        'success',
+        'Maintenance sweep completed',
+        `Executed ${res.queued.join(', ')} · processed=${res.processed}, failed=${res.failed}.`
+      );
+      await loadJobs();
+    } catch (err) {
+      onNotify('error', 'Maintenance failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setRunningJobs(false);
+    }
+  };
 
   const handleSaveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -269,8 +464,11 @@ export const SettingsGovernanceTab: React.FC<SettingsGovernanceTabProps> = ({
       {/* Sub-Tab Switcher */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
         {[
-          { id: 'company' as const, label: 'Company Branding & Profile', icon: Building2 },
-          { id: 'policies' as const, label: 'Leave & Indian Statutory Rules', icon: Scale },
+          { id: 'company' as const, label: 'Company Branding', icon: Building2 },
+          { id: 'departments' as const, label: `Departments (${departments.length})`, icon: FolderKanban },
+          { id: 'users' as const, label: 'Users & Access', icon: Users },
+          { id: 'policies' as const, label: 'Leave & Statutory Rules', icon: Scale },
+          { id: 'jobs' as const, label: 'Background Jobs', icon: Cpu },
           { id: 'audit' as const, label: 'Immutable Audit Logs', icon: ShieldAlert },
         ].map((item) => {
           const Icon = item.icon;
@@ -464,12 +662,13 @@ export const SettingsGovernanceTab: React.FC<SettingsGovernanceTabProps> = ({
               subtitle="Instant preview across sidebar & documents"
             >
               <div className="rounded-xl bg-slate-950 p-4 text-white">
-                <div className="flex items-center gap-2.5">
-                  <span
-                    className="h-8 w-8 rounded-lg flex items-center justify-center font-display font-bold text-sm text-white"
-                    style={{ backgroundColor: companyForm.brandAccentColor }}
-                  >
-                    {companyForm.companyName.slice(0, 1).toUpperCase() || 'K'}
+                <div className="flex items-center gap-3">
+                  <span className="h-9 w-12 rounded-lg bg-white px-1.5 py-1 flex items-center justify-center shadow-sm shrink-0">
+                    <img
+                      src="/company-logo.png"
+                      alt={`${companyForm.companyName} logo`}
+                      className="h-full w-full object-contain"
+                    />
                   </span>
                   <div className="min-w-0">
                     <p className="font-display text-sm font-bold truncate">
@@ -511,6 +710,375 @@ export const SettingsGovernanceTab: React.FC<SettingsGovernanceTabProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* SUB-TAB: DEPARTMENTS CRUD */}
+      {subTab === 'departments' && (
+        <div className="space-y-6">
+          <SectionCard
+            title="Create Department"
+            subtitle="Add new organizational units and cost centers for employee assignment and payroll reporting."
+          >
+            <form
+              onSubmit={(e) => void handleCreateDepartment(e)}
+              className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Dept Code *</label>
+                <input
+                  type="text"
+                  required
+                  value={deptCode}
+                  onChange={(e) => setDeptCode(e.target.value.toUpperCase())}
+                  placeholder="e.g., SRE"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs uppercase"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Department Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={deptName}
+                  onChange={(e) => setDeptName(e.target.value)}
+                  placeholder="Site Reliability Engineering"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Cost Center *</label>
+                <input
+                  type="text"
+                  required
+                  value={deptCostCenter}
+                  onChange={(e) => setDeptCostCenter(e.target.value.toUpperCase())}
+                  placeholder="CC-ENG-02"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs uppercase"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingDept}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {savingDept ? 'Adding...' : 'Add Department'}
+              </button>
+            </form>
+          </SectionCard>
+
+          <SectionCard
+            title={`Active Departments (${departments.length})`}
+            subtitle="Departments with active employees cannot be archived until employees are reassigned."
+          >
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
+              <table className="min-w-full divide-y divide-slate-200 text-xs">
+                <thead className="bg-slate-50 text-left font-semibold text-slate-600">
+                  <tr>
+                    <th className="px-4 py-2.5">Code</th>
+                    <th className="px-4 py-2.5">Department Name</th>
+                    <th className="px-4 py-2.5">Cost Center</th>
+                    <th className="px-4 py-2.5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {departments.map((d) => (
+                    <tr key={d.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-2.5 font-mono font-semibold text-slate-800">{d.code}</td>
+                      <td className="px-4 py-2.5 font-medium text-slate-900">{d.name}</td>
+                      <td className="px-4 py-2.5 font-mono text-slate-600">{d.costCenter}</td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDepartment(d)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Archive
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </SectionCard>
+        </div>
+      )}
+
+      {/* SUB-TAB: USER ACCOUNTS & RBAC ACCESS */}
+      {subTab === 'users' && (
+        <div className="space-y-6">
+          <SectionCard
+            title="Provision New Login Account"
+            subtitle="Generates a unique temporary password (forced reset on first login) and queues a welcome email."
+          >
+            <form
+              onSubmit={(e) => void handleCreateUser(e)}
+              className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                  placeholder="Riya Sharma"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Work Email *</label>
+                <input
+                  type="email"
+                  required
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                  placeholder="riya@kestrelhr.io"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Role</label>
+                <select
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value as AuthRole)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                >
+                  <option value="EMPLOYEE">Employee</option>
+                  <option value="REPORTING_MANAGER">Reporting Manager</option>
+                  <option value="HR_MANAGER">HR Manager</option>
+                  {currentUser.role === 'SUPER_ADMIN' && <option value="SUPER_ADMIN">Super Admin</option>}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Link Employee</label>
+                <select
+                  value={newUserEmpId}
+                  onChange={(e) => setNewUserEmpId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                >
+                  <option value="">None / External</option>
+                  {allEmployees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.employeeCode} — {emp.firstName} {emp.lastName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="submit"
+                disabled={creatingUser}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                {creatingUser ? 'Creating...' : 'Create Account'}
+              </button>
+            </form>
+
+            {lastTempPassword && (
+              <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+                <strong>One-Time Temporary Password (Dev Mode):</strong>{' '}
+                <span className="font-mono">{lastTempPassword.email}</span> →{' '}
+                <code className="rounded bg-white px-2 py-0.5 font-mono font-bold text-emerald-800 border border-emerald-200">
+                  {lastTempPassword.password}
+                </code>
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title={`Registered User Accounts (${users.length})`}
+            subtitle="Deactivating an account immediately revokes all Bearer and Document Vault sessions."
+            action={
+              <button
+                type="button"
+                onClick={() => void loadUsers()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh
+              </button>
+            }
+          >
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
+              <table className="min-w-full divide-y divide-slate-200 text-xs">
+                <thead className="bg-slate-50 text-left font-semibold text-slate-600">
+                  <tr>
+                    <th className="px-4 py-2.5">User</th>
+                    <th className="px-4 py-2.5">Role</th>
+                    <th className="px-4 py-2.5">2FA</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Access Control</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {loadingUsers ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                        Loading accounts...
+                      </td>
+                    </tr>
+                  ) : (
+                    users.map((u) => (
+                      <tr key={u.userId} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2.5">
+                          <div className="font-semibold text-slate-900">{u.displayName}</div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {u.email} {u.employeeCode ? `· ${u.employeeCode}` : ''}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <select
+                            aria-label={`Role for ${u.displayName}`}
+                            value={u.role}
+                            disabled={u.userId === currentUser.userId}
+                            onChange={(e) => void handleUpdateUserRole(u, e.target.value as AuthRole)}
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium disabled:opacity-60"
+                          >
+                            <option value="EMPLOYEE">Employee</option>
+                            <option value="REPORTING_MANAGER">Reporting Manager</option>
+                            <option value="HR_MANAGER">HR Manager</option>
+                            {currentUser.role === 'SUPER_ADMIN' && (
+                              <option value="SUPER_ADMIN">Super Admin</option>
+                            )}
+                          </select>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              u.totpEnabled
+                                ? 'bg-emerald-500/12 text-emerald-700'
+                                : 'bg-slate-100 text-slate-500'
+                            }`}
+                          >
+                            {u.totpEnabled ? '2FA ON' : 'Off'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <StatusBadge status={u.isActive ? 'ACTIVE' : 'REVOKED'} label={u.isActive ? 'Active' : 'Disabled'} />
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          {u.userId !== currentUser.userId ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleUserActive(u)}
+                              className={`rounded-md px-2.5 py-1 text-xs font-semibold ${
+                                u.isActive
+                                  ? 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                                  : 'border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                              }`}
+                            >
+                              {u.isActive ? 'Deactivate' : 'Reactivate'}
+                            </button>
+                          ) : (
+                            <span className="text-slate-400">Current Admin</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </SectionCard>
+        </div>
+      )}
+
+      {/* SUB-TAB: BACKGROUND JOBS & MAINTENANCE */}
+      {subTab === 'jobs' && (
+        <SectionCard
+          title="Background Job Queue & Scheduled Maintenance"
+          subtitle="Persistent MySQL job ledger for email delivery, session pruning, offer expiry sweeps, and monthly earned leave accruals."
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={runningJobs}
+                onClick={() =>
+                  void handleRunMaintenance({
+                    runPruneSessions: true,
+                    runExpireOffers: true,
+                    runMonthlyLeaveAccrual: false,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                <Play className="h-3.5 w-3.5" />
+                Run Session & Offer Sweep
+              </button>
+              <button
+                type="button"
+                disabled={runningJobs}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      'Credit +1.5 Earned Leave days to all ACTIVE employees for monthly accrual?'
+                    )
+                  ) {
+                    void handleRunMaintenance({
+                      runPruneSessions: false,
+                      runExpireOffers: false,
+                      runMonthlyLeaveAccrual: true,
+                    });
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-60"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Run Monthly Leave Accrual (+1.5d)
+              </button>
+            </div>
+          }
+        >
+          <div className="overflow-x-auto rounded-lg border border-slate-200">
+            <table className="min-w-full divide-y divide-slate-200 text-xs">
+              <thead className="bg-slate-50 text-left font-semibold text-slate-600">
+                <tr>
+                  <th className="px-4 py-2.5">Job ID</th>
+                  <th className="px-4 py-2.5">Job Type</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5">Attempts</th>
+                  <th className="px-4 py-2.5">Completed / Created</th>
+                  <th className="px-4 py-2.5">Last Error</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white">
+                {loadingJobs ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                      Loading background jobs...
+                    </td>
+                  </tr>
+                ) : jobs.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                      No background jobs executed yet.
+                    </td>
+                  </tr>
+                ) : (
+                  jobs.map((j) => (
+                    <tr key={j.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-2.5 font-mono text-slate-600">#{j.id}</td>
+                      <td className="px-4 py-2.5 font-mono font-semibold text-slate-900">{j.jobType}</td>
+                      <td className="px-4 py-2.5">
+                        <StatusBadge status={j.status} />
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-600">{j.attempts}</td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">
+                        {(j.completedAt ?? j.createdAt).replace('T', ' ').slice(0, 19)}
+                      </td>
+                      <td className="px-4 py-2.5 text-rose-600 max-w-xs truncate">
+                        {j.lastError ?? '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </SectionCard>
       )}
 
       {/* SUB-TAB B: LEAVE POLICIES & INDIAN STATUTORY RULES */}

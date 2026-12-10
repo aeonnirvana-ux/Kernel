@@ -505,6 +505,31 @@ export function EmployeesTab({
     }
   };
 
+  const handleArchiveEmployee = async (emp: EmployeeRecord) => {
+    if (
+      !window.confirm(
+        `Archive ${emp.firstName} ${emp.lastName} (${emp.employeeCode})? This soft-deletes the profile and immediately revokes any linked login sessions.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await apiRequest<{ archived: boolean; usersDeactivated: number }>(
+        `/api/employees/${emp.id}`,
+        { method: 'DELETE' }
+      );
+      onNotify(
+        'success',
+        `Archived ${emp.employeeCode}`,
+        `Profile soft-deleted · ${res.usersDeactivated} login account(s) deactivated.`
+      );
+      onDataChanged();
+      await fetchEmployees();
+    } catch (err) {
+      onNotify('error', 'Archive failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
   const attachedCount = Object.keys(uploadedDocs).length;
 
   return (
@@ -755,6 +780,17 @@ export function EmployeesTab({
                                   <Pencil className="h-3.5 w-3.5 text-slate-500" />
                                   Edit
                                 </button>
+                                {currentUser.employeeId !== emp.id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleArchiveEmployee(emp)}
+                                    aria-label={`Archive ${emp.firstName} ${emp.lastName}`}
+                                    title="Archive (Soft Delete) Employee"
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-500 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 whitespace-nowrap"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <span className="text-xs text-slate-400">Read-Only</span>

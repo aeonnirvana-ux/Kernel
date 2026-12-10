@@ -5,6 +5,13 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const certPath = path.resolve(__dirname, 'certs/kestrelhr.crt');
+  const keyPath = path.resolve(__dirname, 'certs/kestrelhr.key');
+  const httpsConfig =
+    fs.existsSync(certPath) && fs.existsSync(keyPath)
+      ? { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) }
+      : undefined;
+
   return {
     plugins: [
       react(),
@@ -34,6 +41,15 @@ export default defineConfig(() => {
       },
     },
     server: {
+      port: 5173,
+      https: httpsConfig,
+      allowedHosts: ['localhost', '127.0.0.1', 'kestrelhr.com', 'www.kestrelhr.com'],
+      proxy: {
+        '/api': {
+          target: process.env.VITE_API_TARGET || 'http://127.0.0.1:8000',
+          changeOrigin: true,
+        },
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

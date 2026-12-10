@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ShieldCheck, CheckCircle2, AlertTriangle } from 'lucide-react';
-import { apiRequest, formatEnumLabel } from '../lib/api';
-import type { EmployeeSummary, ExitType, OffboardingRecord } from '../types/hris';
+import { ShieldCheck, CheckCircle2, AlertTriangle, Calculator, FileDown } from 'lucide-react';
+import { apiRequest, downloadAuthenticatedFile, formatEnumLabel, formatInr } from '../lib/api';
+import type { EmployeeSummary, ExitType, FnfPreview, OffboardingRecord } from '../types/hris';
 import { EmptyState, SlideDrawer, StatusBadge, TableSkeleton } from './ui';
 
 interface OffboardingTabProps {
@@ -20,6 +20,8 @@ export function OffboardingTab({
   const [records, setRecords] = useState<OffboardingRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [fnfPreview, setFnfPreview] = useState<FnfPreview | null>(null);
+  const [loadingFnf, setLoadingFnf] = useState(false);
 
   // Initiate Offboarding Drawer
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -104,6 +106,30 @@ export function OffboardingTab({
     }
   };
 
+  const handleOpenFnfPreview = async (rec: OffboardingRecord) => {
+    setLoadingFnf(true);
+    try {
+      const data = await apiRequest<FnfPreview>(`/api/offboarding/${rec.id}/fnf-preview`);
+      setFnfPreview(data);
+    } catch (err) {
+      onNotify('error', 'Failed to compute F&F settlement', err instanceof Error ? err.message : undefined);
+    } finally {
+      setLoadingFnf(false);
+    }
+  };
+
+  const handleDownloadRelievingPdf = async (rec: OffboardingRecord) => {
+    try {
+      const fname = await downloadAuthenticatedFile(
+        `/api/offboarding/${rec.id}/relieving-letter.pdf`,
+        `Relieving_Letter_${rec.employeeCode}.pdf`
+      );
+      onNotify('success', 'Relieving & Experience Letter PDF downloaded', fname);
+    } catch (err) {
+      onNotify('error', 'PDF download failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
   const handleCompleteOffboarding = async (rec: OffboardingRecord) => {
     setBusyId(rec.id);
     try {
@@ -111,13 +137,14 @@ export function OffboardingTab({
         completed: boolean;
         assetsReturned: number;
         licensesRevoked: number;
+        usersDeactivated?: number;
       }>(`/api/offboarding/${rec.id}/complete`, {
         method: 'POST',
       });
       onNotify(
         'success',
         `Offboarding completed for ${rec.employeeName}`,
-        `Status set to Exited · ${res.assetsReturned} hardware asset(s) returned · ${res.licensesRevoked} SaaS seat(s) revoked.`
+        `Status set to Exited · ${res.assetsReturned} asset(s) returned · ${res.licensesRevoked} seat(s) revoked · ${res.usersDeactivated ?? 0} login account(s) disabled.`
       );
       onDataChanged();
       await loadRecords();
@@ -255,15 +282,34 @@ export function OffboardingTab({
                         Complete all three clearances to unlock final offboarding
                       </span>
                     )}
-                    <button
-                      type="button"
-                      disabled={!allCleared || busyId === rec.id}
-                      onClick={() => void handleCompleteOffboarding(rec)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap"
-                    >
-                      <ShieldCheck className="h-4 w-4" />
-                      {busyId === rec.id ? 'Finalizing Exit...' : 'Complete Offboarding'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={loadingFnf}
+                        onClick={() => void handleOpenFnfPreview(rec)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <Calculator className="h-3.5 w-3.5 text-blue-600" />
+                        F&amp;F Settlement
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadRelievingPdf(rec)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <FileDown className="h-3.5 w-3.5 text-slate-600" />
+                        Relieving PDF
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!allCleared || busyId === rec.id}
+                        onClick={() => void handleCompleteOffboarding(rec)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap"
+                      >
+                        <ShieldCheck className="h-4 w-4" />
+                        {busyId === rec.id ? 'Finalizing Exit...' : 'Complete Offboarding'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -289,6 +335,7 @@ export function OffboardingTab({
                   <th className="px-5 py-3">Last Working Day</th>
                   <th className="px-5 py-3">Reason</th>
                   <th className="px-5 py-3">Status</th>
+                  <th className="px-5 py-3 text-right">Documents</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -308,6 +355,26 @@ export function OffboardingTab({
                     <td className="px-5 py-3.5">
                       <StatusBadge status={rec.employmentStatus} />
                     </td>
+                    <td className="px-5 py-3.5 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenFnfPreview(rec)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <Calculator className="h-3.5 w-3.5 text-blue-600" />
+                          F&amp;F
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadRelievingPdf(rec)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <FileDown className="h-3.5 w-3.5 text-slate-600" />
+                          Relieving PDF
+                        </button>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -315,6 +382,75 @@ export function OffboardingTab({
           </div>
         )}
       </section>
+
+      {/* Full & Final Settlement Preview Drawer */}
+      <SlideDrawer
+        open={Boolean(fnfPreview)}
+        onClose={() => setFnfPreview(null)}
+        title="Full & Final (F&F) Settlement Computation"
+        subtitle={
+          fnfPreview
+            ? `${fnfPreview.employeeName} (${fnfPreview.employeeCode}) · Tenure ${fnfPreview.tenureYears} yrs`
+            : undefined
+        }
+        widthClass="max-w-lg"
+      >
+        {fnfPreview && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs">
+              <div>
+                <span className="text-slate-500">Date of Joining</span>
+                <p className="mt-0.5 font-mono font-semibold text-slate-900">{fnfPreview.dateOfJoining}</p>
+              </div>
+              <div>
+                <span className="text-slate-500">Last Working Day</span>
+                <p className="mt-0.5 font-mono font-semibold text-slate-900">{fnfPreview.lastWorkingDay}</p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 overflow-hidden">
+              <table className="w-full text-sm">
+                <tbody className="divide-y divide-slate-100">
+                  <tr>
+                    <td className="px-4 py-2.5 text-slate-600">Prorated Final Month Salary</td>
+                    <td className="px-4 py-2.5 text-right font-mono font-medium text-slate-900">
+                      {formatInr(fnfPreview.proratedFinalSalary)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5 text-slate-600">
+                      Earned Leave Encashment ({fnfPreview.earnedLeaveDays} days)
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono font-medium text-slate-900">
+                      {formatInr(fnfPreview.leaveEncashment)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5 text-slate-600">Unpaid Approved Reimbursements</td>
+                    <td className="px-4 py-2.5 text-right font-mono font-medium text-slate-900">
+                      {formatInr(fnfPreview.unpaidApprovedReimbursements)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5 text-slate-600">
+                      Statutory Gratuity ({fnfPreview.gratuityEligible ? 'Eligible ≥ 5 yrs' : 'Not Eligible'})
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono font-medium text-slate-900">
+                      {formatInr(fnfPreview.gratuityAmount)}
+                    </td>
+                  </tr>
+                  <tr className="bg-emerald-50/70">
+                    <td className="px-4 py-3 font-semibold text-emerald-950">Total F&amp;F Settlement Payable</td>
+                    <td className="px-4 py-3 text-right font-mono text-base font-bold text-emerald-700">
+                      {formatInr(fnfPreview.totalFnfPayable)}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </SlideDrawer>
 
       {/* Initiate Offboarding Drawer */}
       <SlideDrawer

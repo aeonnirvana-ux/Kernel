@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   LayoutDashboard,
   Users,
@@ -38,6 +39,7 @@ import { OffboardingTab } from './components/OffboardingTab';
 import { LeadershipTab } from './components/LeadershipTab';
 import { DocumentVaultTab } from './components/DocumentVaultTab';
 import { SettingsGovernanceTab } from './components/SettingsGovernanceTab';
+import { AccountSecurityModal } from './components/AccountSecurityModal';
 
 interface NavItem {
   id: NavTabId;
@@ -218,10 +220,33 @@ function formatRoleBadge(role: AuthRole): string {
   return 'Employee';
 }
 
+const VALID_TAB_IDS: NavTabId[] = [
+  'dashboard',
+  'employees',
+  'attendance',
+  'payroll',
+  'assets',
+  'performance',
+  'offboarding',
+  'leadership',
+  'vault',
+  'settings',
+];
+
+function tabFromPathname(pathname: string): NavTabId | null {
+  const seg = pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!seg || seg === 'login') return null;
+  return VALID_TAB_IDS.includes(seg as NavTabId) ? (seg as NavTabId) : null;
+}
+
 export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [companySettings, setCompanySettings] = useState<CompanySettings>(DEFAULT_COMPANY_SETTINGS);
-  const [activeTab, setActiveTab] = useState<NavTabId>('dashboard');
+  const [demoLoginEnabled, setDemoLoginEnabled] = useState<boolean>(true);
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<NavTabId>(
+    () => tabFromPathname(window.location.pathname) ?? 'dashboard'
+  );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [allEmployees, setAllEmployees] = useState<EmployeeSummary[]>([]);
@@ -265,7 +290,11 @@ export default function App() {
         gstin?: string;
         pfEstablishmentCode?: string;
         brandAccentColor: string;
+        demoLoginEnabled?: boolean;
       }>('/api/settings/public');
+      if (typeof pub.demoLoginEnabled === 'boolean') {
+        setDemoLoginEnabled(pub.demoLoginEnabled);
+      }
       setCompanySettings((prev) => ({
         ...prev,
         companyName: pub.companyName || prev.companyName,
@@ -284,15 +313,32 @@ export default function App() {
     void loadPublicBranding();
   }, [loadPublicBranding]);
 
-  // Sync browser path (/login vs /)
+  // Sync browser path (/login, /dashboard, /employees, /payroll, etc.) & smooth scroll-to-top
   useEffect(() => {
     if (!currentUser) {
       if (window.location.pathname !== '/login') {
         window.history.replaceState(null, '', '/login');
       }
-    } else if (window.location.pathname === '/login') {
-      window.history.replaceState(null, '', '/');
+      return;
     }
+    const targetPath = `/${activeTab}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ tab: activeTab }, '', targetPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [currentUser, activeTab]);
+
+  // Handle browser Back/Forward buttons cleanly
+  useEffect(() => {
+    const onPopState = () => {
+      if (!currentUser) return;
+      const fromPath = tabFromPathname(window.location.pathname);
+      if (fromPath) {
+        setActiveTab(fromPath);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   }, [currentUser]);
 
   // Global 401 handler
@@ -372,6 +418,9 @@ export default function App() {
       setAuthToken(token);
       setCurrentUser(user);
       setActiveTab('dashboard');
+      if (user.mustChangePassword) {
+        setSecurityModalOpen(true);
+      }
       notify(
         'success',
         `Welcome back, ${user.displayName}`,
@@ -411,6 +460,7 @@ export default function App() {
             companyName: companySettings.companyName,
             legalEntityName: companySettings.legalEntityName,
             brandAccentColor: companySettings.brandAccentColor,
+            demoLoginEnabled,
           }}
           onAuthenticated={handleAuthenticated}
         />
@@ -439,24 +489,25 @@ export default function App() {
   };
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900">
-      {/* Desktop Persistent Left Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-slate-950 text-slate-200 border-r border-slate-800">
-        <div className="flex h-16 items-center gap-2.5 px-5 border-b border-slate-800/80">
-          <span
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-white shrink-0"
-            style={{ backgroundColor: accentColor }}
-          >
-            <ShieldCheck className="h-4 w-4" />
+    <div className="flex min-h-screen apple-canvas apple-workspace text-slate-900">
+      {/* Desktop Persistent Frosted macOS Left Sidebar */}
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 apple-glass-sidebar z-40">
+        <div className="flex h-16 items-center gap-3 px-5 border-b border-slate-200/60">
+          <span className="flex h-9 w-12 items-center justify-center rounded-xl bg-white/95 px-1.5 py-1 shadow-xs ring-1 ring-slate-200/80 shrink-0">
+            <img
+              src="/company-logo.png"
+              alt={`${companySettings.companyName} logo`}
+              className="h-full w-full object-contain"
+            />
           </span>
           <div className="min-w-0">
             <span
               data-testid="sidebar-company-name"
-              className="block font-display text-base font-bold tracking-tight text-white truncate"
+              className="block font-display text-base font-bold tracking-tight text-slate-900 truncate"
             >
               {companySettings.companyName}
             </span>
-            <span className="block text-[10px] font-medium uppercase tracking-wider text-slate-400">
+            <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               Enterprise HRIS
             </span>
           </div>
@@ -473,35 +524,56 @@ export default function App() {
                 data-testid={`nav-${item.id}`}
                 onClick={() => setActiveTab(item.id)}
                 aria-current={isActive ? 'page' : undefined}
-                style={isActive ? { backgroundColor: accentColor } : undefined}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                className={`relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
                   isActive
                     ? 'text-white'
-                    : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                    : 'text-slate-600 hover:bg-slate-900/[0.045] hover:text-slate-900'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                {isActive && (
+                  <motion.span
+                    layoutId="apple-active-nav-pill"
+                    transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+                    style={{ backgroundColor: accentColor }}
+                    className="absolute inset-0 rounded-xl shadow-[0_6px_18px_rgba(0,113,227,0.28),inset_0_1px_0_rgba(255,255,255,0.25)]"
+                  />
+                )}
+                <Icon className="relative z-10 h-4 w-4 shrink-0" />
+                <span className="relative z-10 truncate">{item.label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="border-t border-slate-800/80 px-4 py-3.5 text-xs text-slate-400 space-y-2.5">
+        <div className="border-t border-slate-200/60 px-4 py-3.5 text-xs text-slate-500 space-y-2.5 bg-white/40">
           <div className="min-w-0">
-            <p className="font-semibold text-slate-100 truncate">{currentUser.displayName}</p>
-            <p className="mt-0.5 text-[11px] text-slate-400 truncate">
+            <p className="font-semibold text-slate-900 truncate">{currentUser.displayName}</p>
+            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
               {currentUser.designation ?? formatRoleBadge(currentUser.role)}
             </p>
-            <span className="mt-1.5 inline-block rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-300">
+            <span className="mt-1.5 inline-block rounded-full border border-slate-200/80 bg-white/80 px-2.5 py-0.5 font-mono text-[10px] font-medium text-slate-600">
               {formatRoleBadge(currentUser.role)}
             </span>
           </div>
           <button
             type="button"
+            data-testid="sidebar-account-security"
+            onClick={() => setSecurityModalOpen(true)}
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200/80 bg-white/80 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-white hover:text-[#0071e3] hover:border-sky-200 shadow-2xs"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+            Security & 2FA
+            {currentUser.totpEnabled && (
+              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.2 text-[9px] font-bold text-emerald-700">
+                ON
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             data-testid="sidebar-sign-out"
             onClick={() => void handleSignOut()}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200/80 bg-white/80 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-white hover:text-rose-600 hover:border-rose-200 shadow-2xs"
           >
             <LogOut className="h-3.5 w-3.5" />
             Sign Out
@@ -509,86 +581,113 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Navigation Drawer */}
-      {mobileNavOpen && (
-        <div
-          className="fixed inset-0 z-50 flex lg:hidden bg-slate-950/50"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Mobile navigation"
-          onClick={() => setMobileNavOpen(false)}
-        >
-          <div
-            className="flex w-64 flex-col bg-slate-950 text-slate-200 h-full"
-            onClick={(e) => e.stopPropagation()}
+      {/* Animated Mobile Frosted Navigation Drawer */}
+      <AnimatePresence>
+        {mobileNavOpen && (
+          <motion.div
+            key="mobile-nav-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            className="fixed inset-0 z-50 flex lg:hidden bg-slate-950/30 backdrop-blur-md"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mobile navigation"
+            onClick={() => setMobileNavOpen(false)}
           >
-            <div className="flex h-16 items-center justify-between px-5 border-b border-slate-800">
-              <span className="font-display text-lg font-bold text-white truncate">
-                {companySettings.companyName}
-              </span>
-              <button
-                type="button"
-                aria-label="Close navigation menu"
-                onClick={() => setMobileNavOpen(false)}
-                className="rounded-lg p-1.5 text-slate-400 hover:text-white"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <nav className="flex-1 space-y-1 px-3 py-4 overflow-y-auto">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const isActive = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    style={isActive ? { backgroundColor: accentColor } : undefined}
-                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${
-                      isActive
-                        ? 'text-white'
-                        : 'text-slate-300 hover:bg-slate-900 hover:text-white'
-                    }`}
-                  >
-                    <Icon className="h-4 w-4 shrink-0" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-            <div className="border-t border-slate-800 px-4 py-3">
-              <button
-                type="button"
-                onClick={() => void handleSignOut()}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                Sign Out ({currentUser.displayName})
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+            <motion.div
+              key="mobile-nav-sheet"
+              initial={{ x: '-100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '-100%' }}
+              transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+              className="flex w-72 flex-col bg-white/88 backdrop-blur-3xl text-slate-800 h-full border-r border-white/80 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex h-16 items-center justify-between px-5 border-b border-slate-200/70">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-8 w-11 items-center justify-center rounded-xl bg-white px-1 py-0.5 shadow-xs ring-1 ring-slate-200/80 shrink-0">
+                    <img
+                      src="/company-logo.png"
+                      alt={`${companySettings.companyName} logo`}
+                      className="h-full w-full object-contain"
+                    />
+                  </span>
+                  <span className="font-display text-base font-bold text-slate-900 truncate">
+                    {companySettings.companyName}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close navigation menu"
+                  onClick={() => setMobileNavOpen(false)}
+                  className="rounded-full bg-slate-100 p-1.5 text-slate-500 hover:text-slate-900"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <nav className="flex-1 space-y-1 px-3 py-4 overflow-y-auto">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(item.id);
+                        setMobileNavOpen(false);
+                      }}
+                      style={isActive ? { backgroundColor: accentColor } : undefined}
+                      className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${
+                        isActive
+                          ? 'text-white shadow-sm'
+                          : 'text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </nav>
+              <div className="border-t border-slate-200/70 px-4 py-3">
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-700"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Sign Out ({currentUser.displayName})
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Main Content Area */}
       <div className="flex flex-1 flex-col lg:pl-64 min-w-0">
-        {/* Clean Contextual Top Bar */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6 lg:px-8">
+        {/* Sticky Frosted Glass Contextual Top Bar */}
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 apple-glass-header px-4 sm:px-6 lg:px-8">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
-              className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden"
+              className="rounded-xl p-2 text-slate-600 hover:bg-slate-900/5 lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
-            <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="font-semibold text-slate-900 whitespace-nowrap">
+            <motion.div
+              key={currentNav.id}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.22, ease: 'easeOut' }}
+              className="flex items-center gap-2 text-sm min-w-0"
+            >
+              <span className="font-display font-semibold tracking-tight text-slate-900 whitespace-nowrap">
                 {currentNav.label}
               </span>
               <span aria-hidden="true" className="text-slate-300 hidden sm:inline">
@@ -597,26 +696,36 @@ export default function App() {
               <span className="text-slate-500 truncate hidden sm:inline">
                 {currentNav.breadcrumb}
               </span>
-            </div>
+            </motion.div>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
             {currentNav.primaryCtaLabel && (
-              <button
+              <motion.button
                 type="button"
+                whileHover={{ scale: 1.02 }}
+                whileTap={{ scale: 0.97 }}
                 onClick={handleHeaderPrimaryAction}
                 style={{ backgroundColor: accentColor }}
-                className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-white hover:opacity-95 transition-opacity whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white shadow-[0_6px_18px_rgba(0,113,227,0.28),inset_0_1px_0_rgba(255,255,255,0.28)] hover:brightness-105 whitespace-nowrap shrink-0"
               >
-                <Plus className="h-4 w-4" />
+                <Plus className="h-3.5 w-3.5" />
                 {currentNav.primaryCtaLabel}
-              </button>
+              </motion.button>
             )}
           </div>
         </header>
 
-        {/* Active Module Viewport */}
+        {/* Active Module Viewport with Fluid Apple Slide & Fade Transitions */}
         <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8 max-w-[1440px] w-full mx-auto">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 12, scale: 0.992 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.995 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 32, mass: 0.85 }}
+            >
           {activeTab === 'dashboard' && (
             <DashboardTab
               currentUser={currentUser}
@@ -706,14 +815,29 @@ export default function App() {
 
           {activeTab === 'settings' && isHrAdmin && (
             <SettingsGovernanceTab
+              currentUser={currentUser}
               companySettings={companySettings}
+              departments={departments}
+              allEmployees={allEmployees}
               onCompanySettingsUpdated={(updated) => setCompanySettings(updated)}
               onDataCleared={handleGlobalDataChanged}
               onNotify={notify}
             />
           )}
+            </motion.div>
+          </AnimatePresence>
         </main>
       </div>
+
+      <AccountSecurityModal
+        open={securityModalOpen}
+        onClose={() => setSecurityModalOpen(false)}
+        currentUser={currentUser}
+        onUserUpdated={(patch) =>
+          setCurrentUser((prev) => (prev ? { ...prev, ...patch } : prev))
+        }
+        onNotify={notify}
+      />
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>

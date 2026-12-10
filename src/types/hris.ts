@@ -19,8 +19,9 @@ export type OfferStatus =
 export type WorkMode = 'ONSITE' | 'REMOTE' | 'HYBRID';
 export type AttendanceStatus = 'PRESENT' | 'ABSENT' | 'HALF_DAY' | 'LATE';
 export type LeaveType = 'SICK' | 'CASUAL' | 'EARNED';
-export type LeaveStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+export type LeaveStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
 export type PaymentStatus = 'DRAFT' | 'PROCESSED' | 'PAID';
+export type ApprovalStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
 export type BankVerificationStatus = 'UNVERIFIED' | 'PENNY_DROP_VERIFIED' | 'FAILED';
 export type PayoutMode = 'IMPS' | 'NEFT' | 'RTGS';
 export type DisbursementStatus = 'PENDING' | 'PROCESSING' | 'PROCESSED' | 'REVERSED';
@@ -225,6 +226,15 @@ export interface Payslip {
   totalDeductions: number;
   netPayable: number;
   paymentStatus: PaymentStatus;
+  approvalStatus?: ApprovalStatus;
+  approvedBy?: number | null;
+  approvedAt?: string | null;
+  lopDays?: number;
+  reimbursementAmount?: number;
+  epfDeduction?: number;
+  esiDeduction?: number;
+  ptDeduction?: number;
+  tdsDeduction?: number;
   paidAt: string | null;
   accountHolderName: string | null;
   bankName: string | null;
@@ -458,10 +468,86 @@ export interface AuthUser {
   displayName: string;
   email: string;
   role: AuthRole;
+  mustChangePassword?: boolean;
+  totpEnabled?: boolean;
   designation: string | null;
   departmentName: string | null;
   dobHintDdmmyyyy?: string | null;
   lastLogin: string | null;
+}
+
+export interface UserAccountRecord {
+  userId: number;
+  employeeId: number | null;
+  employeeCode: string | null;
+  displayName: string;
+  email: string;
+  role: AuthRole;
+  isActive: boolean;
+  mustChangePassword: boolean;
+  totpEnabled: boolean;
+  lastLogin: string | null;
+  createdAt: string;
+}
+
+export interface ActiveSessionRecord {
+  sessionPrefix: string;
+  isCurrent: boolean;
+  ipAddress: string;
+  userAgent: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface TaxEstimate {
+  regime: 'NEW' | 'OLD';
+  annualGross: number;
+  annualTax: number;
+  monthlyTds: number;
+}
+
+export interface TaxDeclaration {
+  id: number;
+  employeeId: number;
+  employeeCode?: string;
+  employeeName?: string;
+  fiscalYear: string;
+  taxRegime: 'NEW' | 'OLD';
+  section80c: number;
+  section80d: number;
+  hraExemption: number;
+  otherExemptions: number;
+  verificationStatus: VerificationStatus;
+  updatedAt?: string;
+  taxEstimate?: TaxEstimate;
+}
+
+export interface FnfPreview {
+  offboardingId: number;
+  employeeId: number;
+  employeeCode: string;
+  employeeName: string;
+  dateOfJoining: string;
+  lastWorkingDay: string;
+  tenureYears: number;
+  proratedFinalSalary: number;
+  earnedLeaveDays: number;
+  leaveEncashment: number;
+  unpaidApprovedReimbursements: number;
+  gratuityEligible: boolean;
+  gratuityAmount: number;
+  totalFnfPayable: number;
+}
+
+export interface BackgroundJobRecord {
+  id: number;
+  jobType: string;
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+  attempts: number;
+  lastError: string | null;
+  scheduledFor: string;
+  completedAt: string | null;
+  createdAt: string;
 }
 
 export interface CompanySettings {
